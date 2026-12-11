@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import { colors } from '@/theme';
 import { useThemeColors, useIsDarkTheme } from '@/hooks/useThemeColors';
 import { neuSurface, neuShadow, neuProgress } from '@/lib/neumorphic';
@@ -15,14 +15,20 @@ import {
   View,
 } from 'react-native';
 import { LineChart } from 'react-native-chart-kit';
-import { useFocusEffect } from '@react-navigation/native';
+import { useFocusEffect, useNavigation, type CompositeNavigationProp } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
+import type { MainStackParamList, TabParamList } from '@/navigation/types';
+import { DesktopTabContext } from '@/navigation/DesktopTabContext';
+import { TrackingService, type TrackingItem } from '@/services/tracking';
+import { ReminderService } from '@/services/reminders';
 import { useResponsiveLayout, type ResponsiveLayout } from '@/hooks/useResponsiveLayout';
 import { SimpleLineChart } from '@/components/SimpleLineChart';
 import { ModernDonutChart } from '@/components/ModernDonutChart';
 import { ScreenSkeleton } from '@/components/Skeleton';
 import { DashboardService } from '@/services/dashboard';
 import type { DashboardData, CategoryDistribution, MonthlyTrend } from '@/types/dashboard';
-import type { BudgetConsumption, Transaction } from '@/types';
+import type { BudgetConsumption, Reminder, Transaction } from '@/types';
 import { formatMoney } from '@/utils/money';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -97,6 +103,10 @@ export function DashboardScreen() {
   const colors = useThemeColors();
   const scheme = useIsDarkTheme() ? 'dark' : 'light';
   const dashboardService = useMemo(() => new DashboardService(), []);
+  const trackingService = useMemo(() => new TrackingService(), []);
+  const reminderService = useMemo(() => new ReminderService(), []);
+  const [pendingItems, setPendingItems] = useState<PendingItem[]>([]);
+  const [pendingReminders, setPendingReminders] = useState<Reminder[]>([]);
   const layout = useResponsiveLayout();
   const isDesktop = Platform.OS === 'web' && layout.isDesktop;
 
@@ -138,6 +148,11 @@ export function DashboardScreen() {
       const dateRange = getDateRange(selectedRange);
       const dashboardData = await dashboardService.getDashboardData(dateRange);
       setData(dashboardData);
+      // Pending items must never block the dashboard
+      trackingService.getPendingItems().then(setPendingItems).catch((e) => console.error('Error loading pending items:', e));
+      reminderService.getAll()
+        .then((all) => setPendingReminders(all.filter(isReminderDue)))
+        .catch((e) => console.error('Error loading pending reminders:', e));
       loadedRange.current = selectedRange;
       hasLoaded.current = true;
     } catch (error) {
@@ -145,7 +160,7 @@ export function DashboardScreen() {
     } finally {
       setLoading(false);
     }
-  }, [dashboardService, selectedRange]);
+  }, [dashboardService, trackingService, reminderService, selectedRange]);
 
   useFocusEffect(
     useCallback(() => {
@@ -179,6 +194,10 @@ export function DashboardScreen() {
 
         {/* Total Balance */}
         <TotalBalanceCard balance={data.totalBalance} />
+
+        {/* Unpaid budget reminders and pending purchases from tracking lists */}
+        <PendingRemindersSection reminders={pendingReminders} />
+        <PendingPurchasesSection items={pendingItems} />
 
         {/* Desktop: Two-column grid for charts */}
         {isDesktop ? (
@@ -285,6 +304,115 @@ function TotalBalanceCard({ balance }: TotalBalanceCardProps) {
         {formatMoney(balance)}
       </Text>
     </View>
+  );
+}
+
+// ─── Pending Sections ────────────────────────────────────────────────────────
+
+const PENDING_LIMIT = 5;
+
+type PendingItem = TrackingItem & { listName: string };
+/** En escritorio las pestañas no son un navigator; en móvil sí. */
+function useGoToTab() {
+  const navigation = useNavigation<DashboardNav>();
+  const desktopNavigate = useContext(DesktopTabContext);
+  return (route: keyof TabParamList) => (desktopNavigate ? desktopNavigate(route) : navigation.navigate(route as any));
+}
+
+type DashboardNav = CompositeNavigationProp<
+  BottomTabNavigationProp<TabParamList>,
+  NativeStackNavigationProp<MainStackParamList>
+>;
+
+/** Same rule as the Budgets screen: unpaid and overdue or due this month. */
+function isReminderDue(r: Reminder): boolean {
+  if (r.isPaid) return false;
+  const now = new Date();
+  const due = new Date(r.dueDate);
+  return r.isOverdue || (due.getFullYear() === now.getFullYear() && due.getMonth() === now.getMonth());
+}
+
+interface PendingRow {
+  key: string;
+  title: string;
+  subtitle: string;
+  amount: number;
+  danger?: boolean;
+  onPress: () => void;
+}
+
+function PendingCard({ title, rows, onSeeAll }: { title: string; rows: PendingRow[]; onSeeAll: () => void }) {
+  const colors = useThemeColors();
+  const scheme = useIsDarkTheme() ? 'dark' : 'light';
+
+  if (rows.length === 0) return null;
+
+  const total = rows.reduce((sum, r) => sum + r.amount, 0);
+
+  return (
+    <View style={[neuSurface(scheme, 'raised'), styles.sectionCard]}>
+      <View style={styles.budgetHeader}>
+        <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>{title} ({rows.length})</Text>
+        <Text style={[styles.budgetAmount, { color: colors.textSecondary }]}>{formatMoney(total)}</Text>
+      </View>
+      {rows.slice(0, PENDING_LIMIT).map((row) => (
+        <TouchableOpacity
+          key={row.key}
+          style={[styles.transactionRow, { borderBottomColor: colors.borderInset }]}
+          onPress={row.onPress}
+          accessibilityRole="button"
+          accessibilityLabel={`${row.title}, ${row.subtitle}`}
+        >
+          <View style={styles.transactionInfo}>
+            <Text style={[styles.transactionDescription, { color: colors.textPrimary }]}>{row.title}</Text>
+            <Text style={[styles.transactionDate, { color: row.danger ? colors.redExpenses : colors.textTertiary }]}>
+              {row.subtitle}
+            </Text>
+          </View>
+          <Text style={[styles.transactionAmount, { color: colors.textPrimary }]}>{formatMoney(row.amount)}</Text>
+        </TouchableOpacity>
+      ))}
+      <TouchableOpacity style={styles.seeAllButton} onPress={onSeeAll} accessibilityRole="button">
+        <Text style={[styles.seeAllText, { color: colors.primary }]}>Ver todos</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+function PendingRemindersSection({ reminders }: { reminders: Reminder[] }) {
+  const goToTab = useGoToTab();
+  const goToBudgets = () => goToTab('Budgets');
+  return (
+    <PendingCard
+      title="Pagos pendientes"
+      onSeeAll={goToBudgets}
+      rows={reminders.map((r) => ({
+        key: r.id,
+        title: r.description,
+        subtitle: `${r.isOverdue ? 'Vencido' : 'Vence'} ${formatDate(new Date(r.dueDate))}`,
+        amount: r.amount,
+        danger: r.isOverdue,
+        onPress: goToBudgets,
+      }))}
+    />
+  );
+}
+
+function PendingPurchasesSection({ items }: { items: PendingItem[] }) {
+  const navigation = useNavigation<DashboardNav>();
+  const goToTab = useGoToTab();
+  return (
+    <PendingCard
+      title="Pendientes por comprar"
+      onSeeAll={() => goToTab('Tracking')}
+      rows={items.map((item) => ({
+        key: item.id,
+        title: item.name,
+        subtitle: item.listName + (item.nextPurchaseDate ? ` · se acaba ${formatDate(item.nextPurchaseDate)}` : ''),
+        amount: item.price,
+        onPress: () => navigation.navigate('TrackingListDetail', { listId: item.listId }),
+      }))}
+    />
   );
 }
 
@@ -748,6 +876,15 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     marginBottom: 12,
+  },
+
+  seeAllButton: {
+    alignItems: 'center',
+    paddingTop: 12,
+  },
+  seeAllText: {
+    fontSize: 14,
+    fontWeight: '600',
   },
 
   // Budget Progress

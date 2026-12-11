@@ -113,6 +113,14 @@ export interface Reminder {
 
 export type Currency = 'COP' | 'USD' | 'EUR' | 'MXN' | 'ARS' | 'PEN' | 'CLP' | 'BRL';
 
+export type PayFrequency = 'monthly' | 'biweekly' | 'weekly';
+
+/** monthly: day 1-31 · biweekly: 15 and 30 (day unused) · weekly: 0-6, 0 = domingo */
+export interface PaySchedule {
+  frequency: PayFrequency;
+  day: number;
+}
+
 export interface Profile {
   id: string;
   userId: string;
@@ -121,6 +129,7 @@ export interface Profile {
   phone: string | null;
   currency: Currency;
   language: string;
+  paySchedule: PaySchedule | null;
   createdAt: Date;
   updatedAt: Date;
 }
