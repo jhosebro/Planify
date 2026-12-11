@@ -20,6 +20,7 @@ import { TourHeaderButton } from '@/components/TourHeaderButton';
 import { AppIcon, type IconName } from '@/components/AppIcon';
 import { useTourStore } from '@/store/tourStore';
 import type { TabParamList } from './types';
+import { DesktopTabContext } from './DesktopTabContext';
 
 const Tab = createBottomTabNavigator<TabParamList>();
 
@@ -129,7 +130,9 @@ function DesktopTabLayout() {
           )}
         </View>
         <View style={desktopStyles.screenContainer}>
-          <ActiveScreen />
+          <DesktopTabContext.Provider value={handleNavigate}>
+            <ActiveScreen />
+          </DesktopTabContext.Provider>
         </View>
       </View>
     </View>

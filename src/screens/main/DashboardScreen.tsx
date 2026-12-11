@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import { colors } from '@/theme';
 import { useThemeColors, useIsDarkTheme } from '@/hooks/useThemeColors';
 import { neuSurface, neuShadow, neuProgress } from '@/lib/neumorphic';
@@ -19,6 +19,7 @@ import { useFocusEffect, useNavigation, type CompositeNavigationProp } from '@re
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import type { MainStackParamList, TabParamList } from '@/navigation/types';
+import { DesktopTabContext } from '@/navigation/DesktopTabContext';
 import { TrackingService, type TrackingItem } from '@/services/tracking';
 import { ReminderService } from '@/services/reminders';
 import { useResponsiveLayout, type ResponsiveLayout } from '@/hooks/useResponsiveLayout';
@@ -311,6 +312,13 @@ function TotalBalanceCard({ balance }: TotalBalanceCardProps) {
 const PENDING_LIMIT = 5;
 
 type PendingItem = TrackingItem & { listName: string };
+/** En escritorio las pestañas no son un navigator; en móvil sí. */
+function useGoToTab() {
+  const navigation = useNavigation<DashboardNav>();
+  const desktopNavigate = useContext(DesktopTabContext);
+  return (route: keyof TabParamList) => (desktopNavigate ? desktopNavigate(route) : navigation.navigate(route as any));
+}
+
 type DashboardNav = CompositeNavigationProp<
   BottomTabNavigationProp<TabParamList>,
   NativeStackNavigationProp<MainStackParamList>
@@ -372,8 +380,8 @@ function PendingCard({ title, rows, onSeeAll }: { title: string; rows: PendingRo
 }
 
 function PendingRemindersSection({ reminders }: { reminders: Reminder[] }) {
-  const navigation = useNavigation<DashboardNav>();
-  const goToBudgets = () => navigation.navigate('Budgets');
+  const goToTab = useGoToTab();
+  const goToBudgets = () => goToTab('Budgets');
   return (
     <PendingCard
       title="Pagos pendientes"
@@ -392,10 +400,11 @@ function PendingRemindersSection({ reminders }: { reminders: Reminder[] }) {
 
 function PendingPurchasesSection({ items }: { items: PendingItem[] }) {
   const navigation = useNavigation<DashboardNav>();
+  const goToTab = useGoToTab();
   return (
     <PendingCard
       title="Pendientes por comprar"
-      onSeeAll={() => navigation.navigate('Tracking')}
+      onSeeAll={() => goToTab('Tracking')}
       rows={items.map((item) => ({
         key: item.id,
         title: item.name,
