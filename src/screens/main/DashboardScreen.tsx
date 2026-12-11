@@ -15,7 +15,10 @@ import {
   View,
 } from 'react-native';
 import { LineChart } from 'react-native-chart-kit';
-import { useFocusEffect } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import type { MainStackParamList } from '@/navigation/types';
+import { TrackingService, type TrackingItem } from '@/services/tracking';
 import { useResponsiveLayout, type ResponsiveLayout } from '@/hooks/useResponsiveLayout';
 import { SimpleLineChart } from '@/components/SimpleLineChart';
 import { ModernDonutChart } from '@/components/ModernDonutChart';
@@ -97,6 +100,8 @@ export function DashboardScreen() {
   const colors = useThemeColors();
   const scheme = useIsDarkTheme() ? 'dark' : 'light';
   const dashboardService = useMemo(() => new DashboardService(), []);
+  const trackingService = useMemo(() => new TrackingService(), []);
+  const [pendingItems, setPendingItems] = useState<PendingItem[]>([]);
   const layout = useResponsiveLayout();
   const isDesktop = Platform.OS === 'web' && layout.isDesktop;
 
@@ -138,6 +143,8 @@ export function DashboardScreen() {
       const dateRange = getDateRange(selectedRange);
       const dashboardData = await dashboardService.getDashboardData(dateRange);
       setData(dashboardData);
+      // Pending items must never block the dashboard
+      trackingService.getPendingItems().then(setPendingItems).catch((e) => console.error('Error loading pending items:', e));
       loadedRange.current = selectedRange;
       hasLoaded.current = true;
     } catch (error) {
@@ -145,7 +152,7 @@ export function DashboardScreen() {
     } finally {
       setLoading(false);
     }
-  }, [dashboardService, selectedRange]);
+  }, [dashboardService, trackingService, selectedRange]);
 
   useFocusEffect(
     useCallback(() => {
@@ -179,6 +186,9 @@ export function DashboardScreen() {
 
         {/* Total Balance */}
         <TotalBalanceCard balance={data.totalBalance} />
+
+        {/* Pending purchases from tracking lists */}
+        <PendingPurchasesSection items={pendingItems} />
 
         {/* Desktop: Two-column grid for charts */}
         {isDesktop ? (
@@ -284,6 +294,47 @@ function TotalBalanceCard({ balance }: TotalBalanceCardProps) {
       <Text style={[styles.balanceAmount, { color: '#FFFFFF' }, balance < 0 && styles.negativeAmount]}>
         {formatMoney(balance)}
       </Text>
+    </View>
+  );
+}
+
+// ─── Pending Purchases Section ───────────────────────────────────────────────
+
+type PendingItem = TrackingItem & { listName: string };
+
+function PendingPurchasesSection({ items }: { items: PendingItem[] }) {
+  const colors = useThemeColors();
+  const scheme = useIsDarkTheme() ? 'dark' : 'light';
+  const navigation = useNavigation<NativeStackNavigationProp<MainStackParamList>>();
+
+  if (items.length === 0) return null;
+
+  const total = items.reduce((sum, i) => sum + i.price, 0);
+
+  return (
+    <View style={[neuSurface(scheme, 'raised'), styles.sectionCard]}>
+      <View style={styles.budgetHeader}>
+        <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>Pendientes por comprar ({items.length})</Text>
+        <Text style={[styles.budgetAmount, { color: colors.textSecondary }]}>{formatMoney(total)}</Text>
+      </View>
+      {items.map((item) => (
+        <TouchableOpacity
+          key={item.id}
+          style={[styles.transactionRow, { borderBottomColor: colors.borderInset }]}
+          onPress={() => navigation.navigate('TrackingListDetail', { listId: item.listId })}
+          accessibilityRole="button"
+          accessibilityLabel={`${item.name}, lista ${item.listName}`}
+        >
+          <View style={styles.transactionInfo}>
+            <Text style={[styles.transactionDescription, { color: colors.textPrimary }]}>{item.name}</Text>
+            <Text style={[styles.transactionDate, { color: colors.textTertiary }]}>
+              {item.listName}
+              {item.nextPurchaseDate ? ` · se acaba ${formatDate(item.nextPurchaseDate)}` : ''}
+            </Text>
+          </View>
+          <Text style={[styles.transactionAmount, { color: colors.textPrimary }]}>{formatMoney(item.price)}</Text>
+        </TouchableOpacity>
+      ))}
     </View>
   );
 }

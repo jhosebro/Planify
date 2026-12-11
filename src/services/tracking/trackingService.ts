@@ -298,6 +298,20 @@ export class TrackingService {
     return items;
   }
 
+  /** Everything the user has to buy across all lists, for the home screen. */
+  async getPendingItems(): Promise<(TrackingItem & { listName: string })[]> {
+    const { data, error } = await supabase
+      .from('tracking_items')
+      .select('*, tracking_lists(name)')
+      .eq('user_id', getUserId())
+      .order('name', { ascending: true });
+    if (error) throw new Error(error.message);
+    const rows = data ?? [];
+    const items = rows.map((r: any) => ({ ...this.mapItem(r), listName: r.tracking_lists?.name ?? '' }));
+    await this.flagDue(items.filter((i) => !i.needsToBuy), await this.getPaySchedule());
+    return items.filter((i) => i.needsToBuy);
+  }
+
   /**
    * Runs on login / app start: learns missing averages from purchase history,
    * then flags everything that must be bought before the next payday.
