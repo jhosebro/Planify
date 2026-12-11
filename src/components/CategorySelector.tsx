@@ -44,14 +44,9 @@ export function CategorySelector({ selectedId, onSelect }: CategorySelectorProps
       .eq('user_id', userId)
       .order('name');
 
-    const cats = data ?? [];
-    setCategories(cats);
-
-    // Auto-select first if nothing selected
-    if (cats.length > 0 && !selectedId) {
-      onSelect(cats[0].id);
-    }
-  }, [selectedId, onSelect]);
+    // No auto-select: in edit mode it raced the record load and overwrote the saved category.
+    setCategories(data ?? []);
+  }, []);
 
   useEffect(() => {
     loadCategories();
