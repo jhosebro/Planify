@@ -1,5 +1,5 @@
 import { supabase } from '@/lib/supabase';
-import type { Currency, Profile } from '@/types';
+import type { Currency, PaySchedule, Profile } from '@/types';
 import { useAuthStore } from '@/store/authStore';
 
 export interface UpdateProfileInput {
@@ -8,6 +8,7 @@ export interface UpdateProfileInput {
   phone?: string | null;
   currency?: Currency;
   language?: string;
+  paySchedule?: PaySchedule | null;
 }
 
 function getUserId(): string {
@@ -53,6 +54,10 @@ export class ProfileService {
     if (input.avatarUrl !== undefined) updatePayload.avatar_url = input.avatarUrl;
     if (input.phone !== undefined) updatePayload.phone = input.phone;
     if (input.currency !== undefined) updatePayload.currency = input.currency;
+    if (input.paySchedule !== undefined) {
+      updatePayload.pay_frequency = input.paySchedule?.frequency ?? null;
+      updatePayload.pay_day = input.paySchedule?.day ?? null;
+    }
     if (input.language !== undefined) updatePayload.language = input.language;
 
     const { data, error } = await supabase
@@ -114,6 +119,7 @@ export class ProfileService {
       phone: row.phone,
       currency: row.currency as Currency,
       language: row.language,
+      paySchedule: row.pay_frequency ? { frequency: row.pay_frequency, day: row.pay_day ?? 0 } : null,
       createdAt: new Date(row.created_at),
       updatedAt: new Date(row.updated_at),
     };

@@ -1,5 +1,21 @@
 import { supabase } from '@/lib/supabase';
 import { useAuthStore } from '@/store/authStore';
+import type { PaySchedule } from '@/types';
+
+// ─── Date helpers ────────────────────────────────────────────────────────────
+// DATE columns are calendar days in the user's local time; toISOString() would
+// shift them to UTC (in Colombia, after 7 p. m. it saved tomorrow).
+
+export function toLocalDateString(d: Date): string {
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+export function fromLocalDateString(s: string): Date {
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -79,6 +95,75 @@ function calculateNextPurchaseDate(lastPurchaseDate?: Date, averageDurationDays?
   const next = new Date(lastPurchaseDate);
   next.setDate(next.getDate() + averageDurationDays);
   return next;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Days the item really lasted, blended 50/50 with the previous average so one
+ * odd purchase doesn't swing it. Same-day re-purchases keep the old average.
+ */
+export function learnDurationDays(
+  lastPurchaseDate: Date | undefined,
+  averageDurationDays: number | undefined,
+  today: Date,
+): number | undefined {
+  if (!lastPurchaseDate) return averageDurationDays;
+  const elapsed = Math.round((today.getTime() - lastPurchaseDate.getTime()) / DAY_MS);
+  if (elapsed < 1) return averageDurationDays;
+  return averageDurationDays ? Math.round((averageDurationDays + elapsed) / 2) : elapsed;
+}
+
+function startOfDay(d: Date): Date {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+export function isPayday(d: Date, s: PaySchedule): boolean {
+  const monthEnd = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  switch (s.frequency) {
+    case 'monthly': return d.getDate() === Math.min(s.day, monthEnd);
+    case 'biweekly': return d.getDate() === 15 || d.getDate() === Math.min(30, monthEnd);
+    case 'weekly': return d.getDay() === s.day;
+  }
+}
+
+/** First payday after today (start of that day). Every schedule pays at least once in 31 days. */
+export function nextPayday(s: PaySchedule, now: Date): Date {
+  const d = startOfDay(now);
+  for (let i = 1; i <= 31; i++) {
+    d.setDate(d.getDate() + 1);
+    if (isPayday(d, s)) return d;
+  }
+  return d;
+}
+
+/** Latest payday on or before today (start of that day). */
+export function lastPayday(s: PaySchedule, now: Date): Date {
+  const d = startOfDay(now);
+  for (let i = 0; i <= 31 && !isPayday(d, s); i++) d.setDate(d.getDate() - 1);
+  return d;
+}
+
+/**
+ * Should be flagged "por comprar":
+ * - it already ran out and nobody touched it since, or
+ * - with a pay schedule: it runs out before the next payday and nobody touched it
+ *   since the current pay period began (so it shows up on payday, and a manual
+ *   uncheck or a purchase within the period sticks).
+ */
+export function isDueForRestock(item: TrackingItem, now: Date, schedule?: PaySchedule | null): boolean {
+  const next = item.nextPurchaseDate;
+  if (item.needsToBuy || !next) return false;
+  if (next <= now && item.updatedAt < next) return true;
+  return !!schedule && next <= nextPayday(schedule, now) && item.updatedAt < lastPayday(schedule, now);
+}
+
+/** Average days between purchases on distinct days; undefined with fewer than two. */
+export function averageGapDays(dates: Date[]): number | undefined {
+  const days = [...new Set(dates.map(toLocalDateString))].sort().map(fromLocalDateString);
+  if (days.length < 2) return undefined;
+  const span = (days[days.length - 1].getTime() - days[0].getTime()) / DAY_MS;
+  return Math.round(span / (days.length - 1));
 }
 
 // ─── Service ─────────────────────────────────────────────────────────────────
@@ -187,7 +272,7 @@ export class TrackingService {
         user_id: userId,
         name: input.name,
         price: input.price,
-        last_purchase_date: input.lastPurchaseDate?.toISOString().split('T')[0] ?? null,
+        last_purchase_date: (input.lastPurchaseDate ? toLocalDateString(input.lastPurchaseDate) : null),
         average_duration_days: input.averageDurationDays ?? null,
         needs_to_buy: input.needsToBuy ?? false,
         notes: input.notes ?? null,
@@ -208,7 +293,89 @@ export class TrackingService {
       .order('name', { ascending: true });
 
     if (error) throw new Error(error.message);
-    return (data ?? []).map(this.mapItem);
+    const items = (data ?? []).map(this.mapItem);
+    await this.flagDue(items, await this.getPaySchedule());
+    return items;
+  }
+
+  /**
+   * Runs on login / app start: learns missing averages from purchase history,
+   * then flags everything that must be bought before the next payday.
+   */
+  async refreshPending(): Promise<void> {
+    const userId = getUserId();
+    const { data, error } = await supabase
+      .from('tracking_items')
+      .select()
+      .eq('user_id', userId)
+      .eq('needs_to_buy', false);
+    if (error) throw new Error(error.message);
+    const items = (data ?? []).map(this.mapItem);
+    await this.backfillAverages(userId, items);
+    await this.flagDue(items, await this.getPaySchedule());
+  }
+
+  private async getPaySchedule(): Promise<PaySchedule | null> {
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('pay_frequency, pay_day')
+      .eq('user_id', getUserId())
+      .maybeSingle();
+    // Columns missing (migration not run) or no profile: keep the "already ran out" rule only
+    if (error || !data?.pay_frequency) return null;
+    return { frequency: data.pay_frequency, day: data.pay_day ?? 0 };
+  }
+
+  private async flagDue(items: TrackingItem[], schedule: PaySchedule | null): Promise<void> {
+    const now = new Date();
+    const dueIds = items.filter((i) => isDueForRestock(i, now, schedule)).map((i) => i.id);
+    if (dueIds.length === 0) return;
+    const { error } = await supabase
+      .from('tracking_items')
+      .update({ needs_to_buy: true, updated_at: now.toISOString() })
+      .in('id', dueIds);
+    if (error) console.error('Error flagging due items:', error);
+    else for (const i of items) if (dueIds.includes(i.id)) i.needsToBuy = true;
+  }
+
+  /**
+   * Items with no average yet: derive it from the "Compra: <nombre>" expenses
+   * created when marking purchases. Leaves updated_at alone so flagging still works.
+   * shortcut: matches by name, so same-named items in two lists share history.
+   */
+  private async backfillAverages(userId: string, items: TrackingItem[]): Promise<void> {
+    const missing = items.filter((i) => !i.averageDurationDays);
+    if (missing.length === 0) return;
+    const { data, error } = await supabase
+      .from('transactions')
+      .select('description, date')
+      .eq('user_id', userId)
+      .eq('type', 'expense')
+      .in('description', missing.map((i) => `Compra: ${i.name}`));
+    if (error) {
+      console.error('Error reading purchase history:', error);
+      return;
+    }
+    for (const item of missing) {
+      const dates = (data ?? [])
+        .filter((t) => t.description === `Compra: ${item.name}`)
+        .map((t) => new Date(t.date));
+      const avg = averageGapDays(dates);
+      if (!avg) continue;
+      const last = new Date(Math.max(...dates.map((d) => d.getTime())));
+      const lastPurchaseDate = item.lastPurchaseDate && item.lastPurchaseDate > last ? item.lastPurchaseDate : startOfDay(last);
+      const { error: upError } = await supabase
+        .from('tracking_items')
+        .update({ average_duration_days: avg, last_purchase_date: toLocalDateString(lastPurchaseDate) })
+        .eq('id', item.id);
+      if (upError) {
+        console.error('Error saving learned average:', upError);
+        continue;
+      }
+      item.averageDurationDays = avg;
+      item.lastPurchaseDate = lastPurchaseDate;
+      item.nextPurchaseDate = calculateNextPurchaseDate(lastPurchaseDate, avg);
+    }
   }
 
   async updateItem(id: string, input: UpdateTrackingItemInput): Promise<TrackingItem> {
@@ -217,7 +384,7 @@ export class TrackingService {
     if (input.price !== undefined) updates.price = input.price;
     if (input.lastPurchaseDate !== undefined) {
       updates.last_purchase_date = input.lastPurchaseDate
-        ? input.lastPurchaseDate.toISOString().split('T')[0]
+        ? toLocalDateString(input.lastPurchaseDate)
         : null;
     }
     if (input.averageDurationDays !== undefined) {
@@ -260,17 +427,21 @@ export class TrackingService {
     return this.mapItem(data);
   }
 
-  async markAsPurchased(id: string): Promise<TrackingItem> {
-    const today = new Date().toISOString().split('T')[0];
+  /** Marks bought today at the price paid, and learns how long it really lasted. */
+  async markAsPurchased(item: TrackingItem, pricePaid: number): Promise<TrackingItem> {
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
     const { data, error } = await supabase
       .from('tracking_items')
       .update({
         needs_to_buy: false,
-        last_purchase_date: today,
-        updated_at: new Date().toISOString(),
+        price: pricePaid,
+        last_purchase_date: toLocalDateString(today),
+        average_duration_days: learnDurationDays(item.lastPurchaseDate, item.averageDurationDays, today) ?? null,
+        updated_at: now.toISOString(),
       })
-      .eq('id', id)
+      .eq('id', item.id)
       .select()
       .single();
 
@@ -302,7 +473,7 @@ export class TrackingService {
   }
 
   private mapItem(row: any): TrackingItem {
-    const lastPurchaseDate = row.last_purchase_date ? new Date(row.last_purchase_date) : undefined;
+    const lastPurchaseDate = row.last_purchase_date ? fromLocalDateString(row.last_purchase_date) : undefined;
     const averageDurationDays = row.average_duration_days ?? undefined;
 
     return {

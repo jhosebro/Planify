@@ -8,6 +8,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
@@ -15,7 +16,7 @@ import { useNavigation, useRoute, useFocusEffect } from '@react-navigation/nativ
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { RouteProp } from '@react-navigation/native';
 import { useThemeColors, useIsDarkTheme } from '@/hooks/useThemeColors';
-import { neuSurface, neuShadow, neuProgress } from '@/lib/neumorphic';
+import { neuSurface, neuShadow, neuProgress, neuInset } from '@/lib/neumorphic';
 import { useResponsiveLayout } from '@/hooks/useResponsiveLayout';
 import { TrackingService } from '@/services/tracking';
 import type { TrackingList, TrackingItem } from '@/services/tracking';
@@ -33,7 +34,7 @@ import { formatMoney } from '@/utils/money';
 
 
 function formatDate(date: Date): string {
-  return date.toLocaleDateString('es', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  return date.toLocaleDateString('es', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
 function getDaysUntilNextPurchase(item: TrackingItem): { days: number; isOverdue: boolean } | null {
@@ -80,6 +81,7 @@ export function TrackingListDetailScreen() {
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [purchaseLoading, setPurchaseLoading] = useState(false);
+  const [purchasePriceText, setPurchasePriceText] = useState('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -158,6 +160,7 @@ export function TrackingListDetailScreen() {
 
   const handleOpenPurchaseModal = async (item: TrackingItem) => {
     setPurchaseItem(item);
+    setPurchasePriceText(String(item.price / 100));
     setPurchaseLoading(false);
     setSelectedAccountId(null);
     setSelectedCategoryId(budgetInfo?.categoryId ?? null);
@@ -203,21 +206,40 @@ export function TrackingListDetailScreen() {
       return;
     }
 
+    const pricePaid = Math.round(parseFloat(purchasePriceText.replace(',', '.') || '0') * 100);
+    if (!(pricePaid > 0)) {
+      const msg = 'Ingresa cuánto pagaste';
+      if (Platform.OS === 'web') alert(msg);
+      else Alert.alert('Precio requerido', msg);
+      return;
+    }
+
     setPurchaseLoading(true);
     try {
-      // 1. Create the expense transaction
-      const transactionService = new TransactionService();
-      await transactionService.create({
-        accountId: selectedAccountId,
-        type: 'expense',
-        amount: purchaseItem.price,
-        categoryId: categoryToUse,
-        date: new Date(),
-        description: `Compra: ${purchaseItem.name}`,
-      });
+      // 1. Mark first: if the expense then fails we roll this back, so a retry never duplicates the expense.
+      const updated = await trackingService.markAsPurchased(purchaseItem, pricePaid);
 
-      // 2. Mark item as purchased (updates last_purchase_date, sets needs_to_buy = false)
-      const updated = await trackingService.markAsPurchased(purchaseItem.id);
+      // 2. Create the expense transaction
+      try {
+        await new TransactionService().create({
+          accountId: selectedAccountId,
+          type: 'expense',
+          amount: pricePaid,
+          categoryId: categoryToUse,
+          date: new Date(),
+          description: `Compra: ${purchaseItem.name}`,
+        });
+      } catch (err) {
+        await trackingService
+          .updateItem(purchaseItem.id, {
+            needsToBuy: purchaseItem.needsToBuy,
+            price: purchaseItem.price,
+            lastPurchaseDate: purchaseItem.lastPurchaseDate ?? null,
+            averageDurationDays: purchaseItem.averageDurationDays ?? null,
+          })
+          .catch((e) => console.error('Error reverting purchase:', e));
+        throw err;
+      }
       setItems((prev) => prev.map((i) => (i.id === purchaseItem.id ? updated : i)));
 
       setPurchaseModalVisible(false);
@@ -381,6 +403,8 @@ export function TrackingListDetailScreen() {
         selectedCategoryId={selectedCategoryId}
         onSelectAccount={setSelectedAccountId}
         onSelectCategory={setSelectedCategoryId}
+        priceText={purchasePriceText}
+        onChangePrice={setPurchasePriceText}
         onConfirm={handleConfirmPurchase}
         onCancel={() => { setPurchaseModalVisible(false); setPurchaseItem(null); }}
         loading={purchaseLoading}
@@ -401,6 +425,8 @@ function PurchaseConfirmModal({
   selectedCategoryId,
   onSelectAccount,
   onSelectCategory,
+  priceText,
+  onChangePrice,
   onConfirm,
   onCancel,
   loading,
@@ -414,6 +440,8 @@ function PurchaseConfirmModal({
   selectedCategoryId: string | null;
   onSelectAccount: (id: string) => void;
   onSelectCategory: (id: string) => void;
+  priceText: string;
+  onChangePrice: (text: string) => void;
   onConfirm: () => void;
   onCancel: () => void;
   loading: boolean;
@@ -431,6 +459,18 @@ function PurchaseConfirmModal({
       onClose={onCancel}
     >
       <ScrollView style={{ maxHeight: 350 }} showsVerticalScrollIndicator={false}>
+        {/* Price actually paid (defaults to the stored price) */}
+        <Text style={[styles.modalLabel, { color: themeColors.textSecondary }]}>¿Cuánto pagaste?</Text>
+        <TextInput
+          style={[styles.modalPriceInput, neuInset(scheme), { color: themeColors.textPrimary }]}
+          value={priceText}
+          onChangeText={onChangePrice}
+          keyboardType="numeric"
+          placeholder="Ej: 15000"
+          placeholderTextColor={themeColors.textTertiary}
+          accessibilityLabel="Precio pagado"
+        />
+
         {/* Account selector */}
         <Text style={[styles.modalLabel, { color: themeColors.textSecondary }]}>¿De qué cuenta sale?</Text>
         <View style={styles.modalOptions}>
@@ -799,6 +839,7 @@ const styles = StyleSheet.create({
 
   // Purchase modal
   modalLabel: { fontSize: 13, fontWeight: '600', marginBottom: 8, marginTop: 4 },
+  modalPriceInput: { borderRadius: 12, paddingHorizontal: 14, paddingVertical: 12, fontSize: 15, marginBottom: 12 },
   modalOptions: { gap: 8, marginBottom: 16 },
   modalOption: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 12, borderRadius: 10, borderWidth: 1.5 },
   modalOptionInfo: { flex: 1 },

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Alert, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Alert, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useResponsiveLayout } from '@/hooks/useResponsiveLayout';
@@ -14,6 +14,10 @@ import type { MainStackParamList } from '@/navigation/types';
 import { ScreenTourModal, type TourSlide } from '@/components/ScreenTourModal';
 import { useScreenTour } from '@/hooks/useScreenTour';
 import { AppIcon, type IconName } from '@/components/AppIcon';
+import { ClayChip } from '@/components/clay';
+import type { PaySchedule } from '@/types';
+
+const WEEKDAYS = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
 
 type SettingsNavProp = NativeStackNavigationProp<MainStackParamList, 'Tabs'>;
 
@@ -68,6 +72,26 @@ export function SettingsScreen() {
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, []);
+
+  const [payDayText, setPayDayText] = useState('');
+  useEffect(() => {
+    if (profile?.paySchedule?.frequency === 'monthly') setPayDayText(String(profile.paySchedule.day));
+  }, [profile?.paySchedule]);
+
+  const savePaySchedule = async (paySchedule: PaySchedule | null) => {
+    try {
+      setProfile(await profileService.update({ paySchedule }));
+    } catch (err) {
+      console.error('[Settings] pay schedule save error:', err);
+      Alert.alert('Error', 'No se pudo guardar tu día de pago. Intenta de nuevo.');
+    }
+  };
+
+  const saveMonthlyDay = () => {
+    const day = parseInt(payDayText, 10);
+    if (day >= 1 && day <= 31) savePaySchedule({ frequency: 'monthly', day });
+    else Alert.alert('Día inválido', 'Escribe un día entre 1 y 31.');
+  };
 
   const handleExportData = () => {
     navigation.navigate('GenerateReport');
@@ -224,6 +248,59 @@ export function SettingsScreen() {
             themeColors={themeColors}
           />
         </View>
+      </View>
+
+      {/* Pay Schedule Section */}
+      <View style={[neuSurface(scheme, 'raised'), styles.sectionCard]}>
+        <Text style={[styles.sectionTitle, { color: themeColors.textPrimary }]}>Día de pago</Text>
+        <Text style={[styles.sectionDescription, { color: themeColors.textSecondary }]}>
+          Seguimiento marcará como "por comprar" lo que se acabe antes de tu próximo pago.
+        </Text>
+        <View style={styles.chipWrap}>
+          <ClayChip label="Sin configurar" active={!profile?.paySchedule} onPress={() => savePaySchedule(null)} />
+          <ClayChip
+            label="Mensual"
+            active={profile?.paySchedule?.frequency === 'monthly'}
+            onPress={() => savePaySchedule({ frequency: 'monthly', day: 30 })}
+          />
+          <ClayChip
+            label="Quincenal (15 y 30)"
+            active={profile?.paySchedule?.frequency === 'biweekly'}
+            onPress={() => savePaySchedule({ frequency: 'biweekly', day: 15 })}
+          />
+          <ClayChip
+            label="Semanal"
+            active={profile?.paySchedule?.frequency === 'weekly'}
+            onPress={() => savePaySchedule({ frequency: 'weekly', day: 5 })}
+          />
+        </View>
+        {profile?.paySchedule?.frequency === 'monthly' && (
+          <View style={styles.payDayRow}>
+            <Text style={{ color: themeColors.textSecondary }}>Día del mes:</Text>
+            <TextInput
+              style={[neuSurface(scheme, 'inset'), styles.payDayInput, { color: themeColors.textPrimary }]}
+              value={payDayText}
+              onChangeText={setPayDayText}
+              onEndEditing={saveMonthlyDay}
+              onSubmitEditing={saveMonthlyDay}
+              keyboardType="number-pad"
+              maxLength={2}
+              accessibilityLabel="Día del mes en que te pagan"
+            />
+          </View>
+        )}
+        {profile?.paySchedule?.frequency === 'weekly' && (
+          <View style={styles.chipWrap}>
+            {WEEKDAYS.map((label, day) => (
+              <ClayChip
+                key={label}
+                label={label}
+                active={profile.paySchedule?.day === day}
+                onPress={() => savePaySchedule({ frequency: 'weekly', day })}
+              />
+            ))}
+          </View>
+        )}
       </View>
 
       {/* Export Section */}
@@ -459,6 +536,10 @@ const styles = StyleSheet.create({
   },
   aiButton: {
 },
+
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 8 },
+  payDayRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 },
+  payDayInput: { width: 64, paddingVertical: 8, borderRadius: 8, textAlign: 'center', fontSize: 15 },
 
   // Theme Section
   themeRow: {
